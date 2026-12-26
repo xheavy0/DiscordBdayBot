@@ -24,7 +24,6 @@ DEFAULT_CHANNEL_ID = int(_channel_env) if _channel_env.isdigit() else None
 
 CHECK_HOUR = 13    # საქართველოს დროით
 CHECK_MINUTE = 0
-WISHES_HOUR = 21   # ამ საათზე მიიღებს იუბილარი მილოცვების ბარათს
 
 MAX_TEMPLATES = 25
 
@@ -702,13 +701,13 @@ async def announce_birthdays(guild: discord.Guild) -> list:
 
 
 # ============================
-# მილოცვების ბარათი
+# მილოცვები ღილაკიდან
 # ============================
-# მილოცვის ქვეშ არის ღილაკი. ყველა წერს თავის მილოცვას,
-# WISHES_HOUR-ზე კი ბოტი ყველაფერს ერთ ბარათად უგზავნის იუბილარს პირადში.
+# მილოცვის ქვეშ არის ღილაკი. დაწერილი მილოცვა იუბილარს მაშინვე მისდის პირადში და ჩატშიც იწერება.
+# თითო ადამიანს ერთი მილოცვა აქვს: თუ თავიდან დაწერს, უკვე გაგზავნილი მესიჯები შესწორდება.
 
 WISH_PREFIX = "wish:"
-WISHES_PER_MESSAGE = 10
+_wish_lock = asyncio.Lock()  # ერთი მილოცვა ორჯერ რომ არ გაიგზავნოს
 
 
 def wish_view(uid: str, year: int, count: int = 0) -> discord.ui.View:
@@ -722,11 +721,75 @@ def wish_view(uid: str, year: int, count: int = 0) -> discord.ui.View:
 
 def can_collect_wishes(bday: dict, year: int) -> bool:
     today = now_ge()
-    return (
-        year == today.year
-        and is_birthday_today(bday, today)
-        and bday.get("wishes_sent_year") != year
-    )
+    return year == today.year and is_birthday_today(bday, today)
+
+
+async def put_wish(target, message_id: Optional[int], embed: discord.Embed, reference=None) -> Optional[int]:
+    """აგზავნის მილოცვას, ან ასწორებს უკვე გაგზავნილს. აბრუნებს მესიჯის ID-ს, None — ვერ გაიგზავნა."""
+    try:
+        if message_id:
+            try:
+                await target.get_partial_message(message_id).edit(embed=embed)
+                return message_id
+            except discord.NotFound:
+                pass  # მესიჯი წაშლილია — თავიდან ვგზავნით
+        message = await target.send(
+            embed=embed, reference=reference, allowed_mentions=discord.AllowedMentions.none()
+        )
+        return message.id
+    except discord.HTTPException as e:
+        print(f"⚠️ მილოცვა ვერ გაიგზავნა ({target}): {e}")
+        return None
+
+
+async def deliver_wish(guild: discord.Guild, uid: str, author_id: str, card_message_id: int = None) -> tuple:
+    """შენახულ მილოცვას იუბილარს პირადში უგზავნის და ჩატში წერს. აბრუნებს (პირადში მივიდა, ჩატში დაიწერა)."""
+    guild_data = load_birthdays().get(str(guild.id), {})
+    bday = guild_data[uid]
+    wish = bday["wishes"][author_id]
+    member = guild.get_member(int(uid))
+    author = guild.get_member(int(author_id))
+    birthday_name = member.display_name if member else bday.get("username", "იუბილარი")
+
+    def make_embed(footer: str) -> discord.Embed:
+        embed = discord.Embed(description=wish["text"], color=discord.Color.pink())
+        embed.set_author(name=f"💌 {wish['name']}", icon_url=author.display_avatar.url if author else None)
+        embed.set_footer(text=footer)
+        return embed
+
+    dm_id = None
+    if member:
+        try:
+            dm = member.dm_channel or await member.create_dm()
+            dm_id = await put_wish(dm, wish.get("dm_id"), make_embed(f"{guild.name} · გილოცავ დაბადების დღეს! 🎉"))
+        except discord.HTTPException as e:
+            print(f"⚠️ {member}-ს პირადში ვერ მივწერე: {e}")
+
+    channel = guild.get_channel_or_thread(wish.get("channel_id") or 0)
+    if channel is None and dm_id is None:
+        channel = get_birthday_channel(guild, guild_data)  # მილოცვა რომ არ დაიკარგოს
+    chat_id = None
+    if channel:
+        reference = None
+        if card_message_id and channel.permissions_for(guild.me).read_message_history:
+            reference = discord.MessageReference(
+                message_id=card_message_id, channel_id=channel.id, fail_if_not_exists=False
+            )
+        chat_id = await put_wish(
+            channel, wish.get("chat_id"), make_embed(f"🎂 მილოცვა: {birthday_name}"), reference
+        )
+
+    # გაგზავნის დროს ფაილი შეიძლება შეცვლილიყო, ამიტომ თავიდან ვკითხულობთ
+    data = load_birthdays()
+    wishes = data.get(str(guild.id), {}).get(uid, {}).get("wishes", {})
+    if author_id in wishes:
+        dm_saved, chat_saved = dm_id or wish.get("dm_id"), chat_id or wish.get("chat_id")
+        if dm_saved or chat_saved:
+            wishes[author_id].update(sent=True, dm_id=dm_saved, chat_id=chat_saved)
+        else:
+            del wishes[author_id]  # ვერსად მივიდა — ავტორს ვეუბნებით, რომ თავიდან სცადოს
+        save_birthdays(data)
+    return dm_id is not None, chat_id is not None
 
 
 class WishModal(discord.ui.Modal):
@@ -736,7 +799,7 @@ class WishModal(discord.ui.Modal):
         self.year = year
         self.birthday_name = birthday_name
         self.text = discord.ui.TextInput(
-            label="შენი მილოცვა",
+            label="შენი მილოცვა (ჩატშიც გამოჩნდება)",
             style=discord.TextStyle.paragraph,
             placeholder="დაწერე რამე თბილი... 🎂",
             default=existing,
@@ -745,29 +808,48 @@ class WishModal(discord.ui.Modal):
         self.add_item(self.text)
 
     async def on_submit(self, interaction: discord.Interaction):
-        data = load_birthdays()
-        bday = data.get(str(interaction.guild_id), {}).get(self.uid)
-        if not bday or not can_collect_wishes(bday, self.year):
-            await interaction.response.send_message("⏰ ბარათი უკვე გაიგზავნა. მიულოცე პირადად! 🎉", ephemeral=True)
-            return
+        # გაგზავნას შეიძლება 3 წამზე მეტი დასჭირდეს, Discord კი პასუხს მანამდე ელოდება
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        author_id = str(interaction.user.id)
 
-        if bday.get("wishes_year") != self.year:
-            bday["wishes"] = {}
-            bday["wishes_year"] = self.year
-        wishes = bday.setdefault("wishes", {})
-        edited = str(interaction.user.id) in wishes
-        wishes[str(interaction.user.id)] = {"name": interaction.user.display_name, "text": self.text.value.strip()}
-        save_birthdays(data)
+        async with _wish_lock:
+            data = load_birthdays()
+            bday = data.get(str(interaction.guild_id), {}).get(self.uid)
+            if not bday or not can_collect_wishes(bday, self.year):
+                await interaction.followup.send("⏰ ეს დაბადების დღე უკვე დასრულდა. მიულოცე პირადად! 🎉", ephemeral=True)
+                return
 
-        verb = "განახლდა" if edited else "ჩაიწერა ბარათში"
-        await interaction.response.send_message(
-            f"💌 შენი მილოცვა {verb}! **{self.birthday_name}** მას {WISHES_HOUR:02d}:00-ზე მიიღებს.",
-            ephemeral=True
-        )
+            if bday.get("wishes_year") != self.year:
+                bday["wishes"] = {}
+                bday["wishes_year"] = self.year
+            wish = bday.setdefault("wishes", {}).setdefault(author_id, {})
+            edited = bool(wish.get("sent"))
+            wish.update(
+                name=interaction.user.display_name, text=self.text.value.strip(),
+                channel_id=interaction.channel_id, sent=False
+            )
+            save_birthdays(data)
+
+            in_dm, in_chat = await deliver_wish(
+                interaction.guild, self.uid, author_id, interaction.message.id if interaction.message else None
+            )
+            count = len(load_birthdays().get(str(interaction.guild_id), {}).get(self.uid, {}).get("wishes", {}))
+
+        name = f"**{self.birthday_name}**"
+        if in_dm and in_chat:
+            result = f"💌 შენი მილოცვა {'განახლდა' if edited else 'გაიგზავნა'}: {name} მას პირადში ნახავს, ჩატშიც წერია."
+        elif in_dm:
+            result = f"💌 {name} შენს მილოცვას პირადში ნახავს, ჩატში კი ვერ დავწერე."
+        elif in_chat:
+            result = f"💌 შენი მილოცვა ჩატში წერია. {name} პირად მესიჯებს ვერ იღებს, ამიტომ იქ ვერ გავუგზავნე."
+        else:
+            result = "❌ მილოცვა ვერ გაიგზავნა. სცადე თავიდან."
+        await interaction.followup.send(result, ephemeral=True)
+
         # ღილაკზე მილოცვების რაოდენობას ვაჩვენებთ
         if interaction.message:
             try:
-                await interaction.message.edit(view=wish_view(self.uid, self.year, len(wishes)))
+                await interaction.message.edit(view=wish_view(self.uid, self.year, count))
             except discord.HTTPException:
                 pass
 
@@ -786,12 +868,12 @@ async def on_wish_button(interaction: discord.Interaction):
 
     if not bday or not can_collect_wishes(bday, year):
         await interaction.response.send_message(
-            "⏰ ეს დაბადების დღე უკვე დასრულდა ან ბარათი გაიგზავნა. მიულოცე პირადად! 🎉", ephemeral=True
+            "⏰ ეს დაბადების დღე უკვე დასრულდა. მიულოცე პირადად! 🎉", ephemeral=True
         )
         return
     if interaction.user.id == int(uid):
         await interaction.response.send_message(
-            f"😄 ეს ღილაკი სხვებისთვისაა! შენი ბარათი {WISHES_HOUR:02d}:00-ზე მოგივა პირადში. 💌", ephemeral=True
+            "😄 ეს ღილაკი სხვებისთვისაა! შენი მილოცვები პირადში მოგივა. 💌", ephemeral=True
         )
         return
 
@@ -802,69 +884,23 @@ async def on_wish_button(interaction: discord.Interaction):
     await interaction.response.send_modal(WishModal(uid, year, name, existing))
 
 
-def build_wish_embeds(member: discord.Member, guild: discord.Guild, wishes: dict) -> list:
-    items = list(wishes.values())
-    embeds = []
-    for i in range(0, len(items), WISHES_PER_MESSAGE):
-        chunk = items[i:i + WISHES_PER_MESSAGE]
-        embed = discord.Embed(color=discord.Color.pink())
-        if i == 0:
-            embed.title = "💌 შენი მილოცვების ბარათი"
-            embed.description = f"**{guild.name}**-ის წევრებმა დაგიწერეს: 🎂"
-            embed.set_thumbnail(url=member.display_avatar.url)
-        for wish in chunk:
-            embed.add_field(name=f"✍️ {wish['name']}", value=wish["text"][:1024], inline=False)
-        embed.set_footer(text=f"სულ {len(items)} მილოცვა · გილოცავ დაბადების დღეს! 🎉")
-        embeds.append(embed)
-    return embeds
+async def deliver_pending_wishes(guild: discord.Guild):
+    """აგზავნის იმას, რაც ჩაიწერა, მაგრამ ვერ გაიგზავნა (მაგ. ბოტი ზუსტად მაშინ გაითიშა)."""
+    async with _wish_lock:
+        for uid, bday in guild_birthdays(load_birthdays().get(str(guild.id), {})):
+            for author_id, wish in bday.get("wishes", {}).items():
+                if not wish.get("sent"):
+                    await deliver_wish(guild, uid, author_id)
 
 
-def mark_wishes_sent(guild_id: int, uid: str, year: int):
+def clear_old_wishes(guild_id: int, today: date):
+    """დაბადების დღის შემდეგ მილოცვების ტექსტებს ფაილში აღარ ვინახავთ."""
     data = load_birthdays()
-    bday = data.get(str(guild_id), {}).get(uid)
-    if bday:
-        bday.pop("wishes", None)
-        bday["wishes_sent_year"] = year
+    old = [b for _, b in guild_birthdays(data.get(str(guild_id), {})) if "wishes" in b and not is_birthday_today(b, today)]
+    for bday in old:
+        del bday["wishes"]
+    if old:
         save_birthdays(data)
-
-
-async def deliver_wish_cards(guild: discord.Guild, now: datetime):
-    guild_data = load_birthdays().get(str(guild.id), {})
-    for uid, bday in guild_birthdays(guild_data):
-        wishes, year = bday.get("wishes"), bday.get("wishes_year")
-        if not wishes or not year or bday.get("wishes_sent_year") == year:
-            continue
-        # ვაგზავნით დაბადების დღის WISHES_HOUR-ზე (ან მოგვიანებით, თუ ბოტი გათიშული იყო)
-        due_date = birthday_in_year(bday, year)
-        if now.date() < due_date or (now.date() == due_date and now.hour < WISHES_HOUR):
-            continue
-
-        member = guild.get_member(int(uid))
-        if not member:
-            mark_wishes_sent(guild.id, uid, year)
-            continue
-
-        embeds = build_wish_embeds(member, guild, wishes)
-        try:
-            for embed in embeds:
-                await member.send(embed=embed)
-        except discord.HTTPException:
-            # DM დახურულია — ბარათს ბდღ channel-ში ვდებთ, რომ მილოცვები არ დაიკარგოს
-            channel = get_birthday_channel(guild, guild_data)
-            if not channel:
-                continue
-            try:
-                await channel.send(
-                    f"{member.mention}, პირადი მესიჯები დახურული გაქვს, ამიტომ შენი ბარათი აქ არის 💌",
-                    embed=embeds[0]
-                )
-                for embed in embeds[1:]:
-                    await channel.send(embed=embed)
-            except discord.HTTPException as e:
-                print(f"❌ {guild.name}: ბარათი ვერ გაიგზავნა ({member}): {e}")
-                continue
-
-        mark_wishes_sent(guild.id, uid, year)
 
 
 # ============================
@@ -973,7 +1009,7 @@ async def birthday_task():
             if after_check_time:
                 await announce_birthdays(guild)
                 await send_reminders(guild, now)
-            await deliver_wish_cards(guild, now)
+            clear_old_wishes(guild.id, now)
         except Exception as e:
             print(f"❌ Birthday task error ({guild.name}): {e!r}")
 
@@ -981,6 +1017,11 @@ async def birthday_task():
 @birthday_task.before_loop
 async def before_birthday_task():
     await bot.wait_until_ready()
+    for guild in bot.guilds:
+        try:
+            await deliver_pending_wishes(guild)
+        except Exception as e:
+            print(f"❌ მილოცვები ვერ გაიგზავნა ({guild.name}): {e!r}")
 
 
 # ============================
