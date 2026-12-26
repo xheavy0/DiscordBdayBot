@@ -137,7 +137,7 @@ async def make_card_bytes(member: discord.abc.User, bday: dict, today: datetime)
         avatar = await member.display_avatar.replace(size=256, format="png").read()
         age_line = f"დღეს {today.year - bday['year']} წლის გახდა" if bday.get("year") else ""
         buf = await asyncio.to_thread(
-            render_card, avatar, member.display_name, "გილოცავ დაბადების დღეს!", age_line
+            render_card, avatar, member.display_name, "გილოცავ დაბადების დღეს!", age_line, member.name
         )
         return buf.getvalue()
     except Exception as e:

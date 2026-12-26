@@ -5,10 +5,13 @@
 # ფონი: assets/birthday_bg.png (ან .jpg). თუ არ არის, ბოტი სადა ფონს დახატავს.
 # ქართული ფონტი: assets/fonts/-ში ჩადებული .ttf ან სერვერზე დაყენებული Noto Sans Georgian
 # (sudo apt install fonts-noto-core). ფონტის გარეშე ბარათი არ იხატება და ბოტი ჩვეულებრივ embed-ს აგზავნის.
+# Noto Sans Georgian-ში მხოლოდ ქართული ასოებია, ამიტომ ლათინურს, ციფრებსა და „!“-ს
+# სათადარიგო ფონტით ვხატავთ (FALLBACK_FONT_CANDIDATES), თორემ მათ ადგილას კუბიკები ჩნდება.
 import glob
 import io
 import os
 import random
+import unicodedata
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -31,6 +34,17 @@ FONT_CANDIDATES = [
     "C:/Windows/Fonts/segoeuib.ttf",  # ლოკალური ტესტისთვის Windows-ზე
     "C:/Windows/Fonts/sylfaen.ttf",
 ]
+# რაც ქართულ ფონტს აკლია, ამათში ვეძებთ, ამ თანმიმდევრობით
+FALLBACK_FONT_CANDIDATES = [
+    "assets/fonts/*.ttf",
+    "/usr/share/fonts/**/NotoSans-Bold.ttf",
+    "/usr/share/fonts/**/NotoSans-Regular.ttf",
+    "/usr/share/fonts/**/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/**/NotoSansSymbols2-Regular.ttf",
+    "C:/Windows/Fonts/segoeuib.ttf",
+    "C:/Windows/Fonts/seguisym.ttf",
+]
+REQUIRED_CHARS = "აA0!"  # ამათ გარეშე ბარათი კუბიკებით გამოვიდოდა
 LETTER_SPACING = 0.08   # ასოებს შორის დაშორება (ფონტის ზომის წილი)
 GLITCH = 0.035          # ციანი/ვარდისფერი „გლიჩ“ წანაცვლება (ფონტის ზომის წილი)
 
@@ -43,8 +57,50 @@ def _find_font():
     return None
 
 
+def _font_paths() -> list:
+    """ქართული ფონტი პირველია, მერე სათადარიგოები."""
+    main = _find_font()
+    if main is None:
+        return []
+    paths = [main]
+    for pattern in FALLBACK_FONT_CANDIDATES:
+        paths += [p for p in sorted(glob.glob(pattern, recursive=True)) if p not in paths]
+    return paths
+
+
+class FontSet:
+    """ერთი ზომის რამდენიმე ფონტი: თითო სიმბოლოს ის ხატავს, რომელსაც ეს სიმბოლო აქვს."""
+
+    def __init__(self, paths, size):
+        self.size = size
+        self.fonts = [ImageFont.truetype(path, size) for path in paths]
+        self._by_char = {}
+
+    def font_for(self, ch):
+        """None — სიმბოლო არცერთ ფონტში არ არის."""
+        if ch not in self._by_char:
+            self._by_char[ch] = next((f for f in self.fonts if _has_glyph(f, ch)), None)
+        return self._by_char[ch]
+
+    def has(self, ch) -> bool:
+        return self.font_for(ch) is not None
+
+    def getmetrics(self):
+        return self.fonts[0].getmetrics()
+
+
 def card_available() -> bool:
-    return Image is not None and _find_font() is not None
+    if Image is None:
+        return False
+    paths = _font_paths()
+    if not paths:
+        return False
+    try:
+        fonts = FontSet(paths, 24)
+    except OSError as e:
+        print(f"⚠️ ბარათის ფონტი ვერ გაიხსნა: {e}")
+        return False
+    return all(fonts.has(ch) for ch in REQUIRED_CHARS)
 
 
 def _background():
@@ -70,15 +126,27 @@ def _background():
 
 
 def _has_glyph(font, ch) -> bool:
+    if ch.isspace():
+        return True
     missing = font.getmask("\U0010FFFF")
     mask = font.getmask(ch)
+    if 0 in mask.size or mask.getbbox() is None:  # უხილავი სიმბოლო (მაგ. emoji-ს ვარიაციის ნიშანი)
+        return False
     return mask.size != missing.size or bytes(mask) != bytes(missing)
+
+
+def _drawable(text: str, fonts) -> str:
+    """ტოვებს მხოლოდ იმას, რისი დახატვაც შეგვიძლია: 𝓓𝓪𝓭𝓭𝔂 → Daddy, emoji ამოვარდება."""
+    out = []
+    for ch in unicodedata.normalize("NFC", text):
+        out += ch if fonts.has(ch) else filter(fonts.has, unicodedata.normalize("NFKC", ch))
+    return " ".join("".join(out).split())
 
 
 def _cyber_case(text: str, font) -> str:
     """ქართულ ტექსტს მთავრულით (დიდი ასოებით) ვწერთ, თუ ფონტს ეს ასოები აქვს."""
     upper = text.upper()
-    if all(_has_glyph(font, ch) for ch in upper if not ch.isspace()):
+    if all(font.has(ch) for ch in upper):
         return upper
     return text
 
@@ -88,23 +156,25 @@ def _spacing(font):
 
 
 def _text_width(draw, text, font):
-    return sum(draw.textlength(ch, font=font) for ch in text) + _spacing(font) * max(len(text) - 1, 0)
+    return sum(draw.textlength(ch, font=font.font_for(ch)) for ch in text) + _spacing(font) * max(len(text) - 1, 0)
 
 
 def _draw_spaced(draw, x, y, text, font, fill):
+    baseline = y + font.getmetrics()[0]  # სხვადასხვა ფონტი ერთ ხაზზე რომ დაჯდეს
     for ch in text:
-        draw.text((x, y), ch, font=font, fill=fill, anchor="la")
-        x += draw.textlength(ch, font=font) + _spacing(font)
+        ch_font = font.font_for(ch)
+        draw.text((x, baseline), ch, font=ch_font, fill=fill, anchor="ls")
+        x += draw.textlength(ch, font=ch_font) + _spacing(font)
 
 
-def _fit_font(draw, text, path, start_size, max_width):
+def _fit_font(draw, text, paths, start_size, max_width):
     size = start_size
     while size > 24:
-        font = ImageFont.truetype(path, size)
+        font = FontSet(paths, size)
         if _text_width(draw, _cyber_case(text, font), font) <= max_width:
             return font
         size -= 4
-    return ImageFont.truetype(path, size)
+    return FontSet(paths, size)
 
 
 def _neon_text(card, cx, y, text, font, fill, glow, radius=10, glitch=False) -> int:
@@ -132,8 +202,15 @@ def _neon_text(card, cx, y, text, font, fill, glow, radius=10, glitch=False) -> 
     return ascent + descent
 
 
-def render_card(avatar_bytes: bytes, name: str, title: str, age_line: str = "") -> io.BytesIO:
-    font_path = _find_font()
+def render_card(avatar_bytes: bytes, name: str, title: str, age_line: str = "",
+                fallback_name: str = "") -> io.BytesIO:
+    """fallback_name — რას დავწერთ, თუ name-ის არცერთი სიმბოლო არ იხატება (მაგ. მხოლოდ emoji-ა)."""
+    font_paths = _font_paths()
+    fonts = FontSet(font_paths, 24)
+    name = _drawable(name, fonts) or _drawable(fallback_name, fonts)
+    title = _drawable(title, fonts)
+    age_line = _drawable(age_line, fonts)
+
     card = _background().convert("RGBA")
     W, H = card.size
 
@@ -164,9 +241,9 @@ def render_card(avatar_bytes: bytes, name: str, title: str, age_line: str = "") 
     # ტექსტი ავატარის ქვეშ, ცენტრში
     draw = ImageDraw.Draw(card)
     max_w = int(W * 0.60)
-    title_font = _fit_font(draw, title, font_path, int(H * 0.058), max_w)
-    name_font = _fit_font(draw, name, font_path, int(H * 0.105), max_w)
-    age_font = _fit_font(draw, age_line or " ", font_path, int(H * 0.045), max_w)
+    title_font = _fit_font(draw, title, font_paths, int(H * 0.058), max_w)
+    name_font = _fit_font(draw, name, font_paths, int(H * 0.105), max_w)
+    age_font = _fit_font(draw, age_line or " ", font_paths, int(H * 0.045), max_w)
 
     y = top + size + int(H * 0.025)
     y += _neon_text(card, cx, y, title, title_font, NEON_CYAN, NEON_CYAN, radius=8)

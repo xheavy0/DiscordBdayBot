@@ -58,7 +58,7 @@ sudo apt install python3 python3-pip git fonts-noto-core -y
 pip3 install -U "discord.py>=2.4.0" Pillow --break-system-packages
 ```
 
-`fonts-noto-core` ბარათზე ქართული ტექსტისთვისაა. ფონტის გარეშე ბოტი ბარათს არ დახატავს და ჩვეულებრივ მილოცვას გააგზავნის.
+`fonts-noto-core` ბარათზე ტექსტისთვისაა: ქართულს `NotoSansGeorgian` ხატავს, ლათინურს და ციფრებს `NotoSans`. ფონტების გარეშე ბოტი ბარათს არ დახატავს და ჩვეულებრივ მილოცვას გააგზავნის.
 
 ### 4. კოდის ჩამოტვირთვა
 
